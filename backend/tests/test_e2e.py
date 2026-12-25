@@ -1,5 +1,6 @@
 import asyncio
 import json
+import os
 import subprocess
 import sys
 import time
@@ -11,387 +12,160 @@ from pymongo import MongoClient
 from websockets.asyncio.client import connect as ws_connect
 
 BACKEND_DIR = Path(__file__).resolve().parent.parent
-if str(BACKEND_DIR) not in sys.path:
-    sys.path.insert(0, str(BACKEND_DIR))
+sys.path.insert(0, str(BACKEND_DIR))
 
-from config import settings
+from config import settings  # noqa: E402
 
+TEST_DB = "chat_application_test"
 BASE_HTTP = "http://127.0.0.1:8765"
-BASE_WS = "ws://127.0.0.1:8765"
-
-TEST_EMAILS = [
-    "alice.demo@example.com",
-    "bob.demo@example.com",
-    "charlie.demo@example.com",
-]
+BASE_WS = "ws://127.0.0.1:8765/ws"
 
 
-def _cleanup_test_records() -> None:
-    """Remove only records created by this E2E test in chat_application."""
-    sync_client = MongoClient(settings.mongodb_uri)
-    try:
-        db = sync_client[settings.db_name]
-        user_docs = list(db["users"].find({"email": {"$in": TEST_EMAILS}}, {"_id": 1}))
-        user_ids = [u["_id"] for u in user_docs]
-        if user_ids:
-            conv_docs = list(
-                db["conversations"].find(
-                    {"participants": {"$in": user_ids}}, {"_id": 1}
-                )
-            )
-            conv_ids = [c["_id"] for c in conv_docs]
-            if conv_ids:
-                db["messages"].delete_many({"conversation_id": {"$in": conv_ids}})
-                db["conversations"].delete_many({"_id": {"$in": conv_ids}})
-            db["users"].delete_many({"_id": {"$in": user_ids}})
-    finally:
-        sync_client.close()
+def tok(uid, email, name="", verified=False):
+    return f"fake|{uid}|{email}|{name}|{1 if verified else 0}"
 
 
-def _assert_no_password_hash(obj) -> None:
-    if isinstance(obj, dict):
-        assert "password_hash" not in obj
-        assert "password" not in obj
-        for v in obj.values():
-            _assert_no_password_hash(v)
-    elif isinstance(obj, list):
-        for item in obj:
-            _assert_no_password_hash(item)
+def hdr(token):
+    return {"Authorization": f"Bearer {token}"}
 
 
-def _wait_for_server(timeout: float = 15.0) -> None:
-    deadline = time.monotonic() + timeout
-    with httpx.Client(trust_env=False, timeout=1.0) as probe:
-        while time.monotonic() < deadline:
-            try:
-                r = probe.get(f"{BASE_HTTP}/api/health")
-                if r.status_code == 200:
-                    return
-            except httpx.HTTPError:
-                pass
-            time.sleep(0.25)
-    raise RuntimeError("Uvicorn test server did not become ready in time")
+async def recv(ws, timeout=5.0):
+    return json.loads(await asyncio.wait_for(ws.recv(), timeout=timeout))
 
 
-async def _recv_json(ws, timeout: float = 5.0) -> dict:
-    raw = await asyncio.wait_for(ws.recv(), timeout=timeout)
-    return json.loads(raw)
-
-
-async def _run_websocket_flow(
-    token_a: str,
-    token_b: str,
-    alice_id: str,
-    bob_id: str,
-    conv_id: str,
-) -> None:
-    sync_client = MongoClient(settings.mongodb_uri)
-    db = sync_client[settings.db_name]
-    try:
-        async with ws_connect(f"{BASE_WS}/ws/{token_a}") as ws_a:
-            async with ws_connect(f"{BASE_WS}/ws/{token_b}") as ws_b:
-                # Alice receives Bob's online_status event
-                status_evt = await _recv_json(ws_a)
-                assert status_evt["type"] == "online_status"
-                assert status_evt["user_id"] == bob_id
-                assert status_evt["is_online"] is True
-
-                # Confirm both users are marked online in MongoDB
-                assert db["users"].find_one({"_id": ObjectId(alice_id)})["is_online"] is True
-                assert db["users"].find_one({"_id": ObjectId(bob_id)})["is_online"] is True
-
-                # Alice sends Message 1
-                await ws_a.send(
-                    json.dumps(
-                        {
-                            "type": "send_message",
-                            "conversation_id": conv_id,
-                            "message": "Hello Bob!",
-                        }
-                    )
-                )
-                ack_1 = await _recv_json(ws_a)
-                recv_1 = await _recv_json(ws_b)
-                assert ack_1["type"] == "message_ack"
-                assert recv_1["type"] == "new_message"
-                assert ack_1["message_id"] == recv_1["message_id"]
-                assert recv_1["sender_id"] == alice_id
-                assert recv_1["receiver_id"] == bob_id
-                assert recv_1["message"] == "Hello Bob!"
-
-                # Bob replies with Message 2
-                await ws_b.send(
-                    json.dumps(
-                        {
-                            "type": "send_message",
-                            "conversation_id": conv_id,
-                            "message": "Hi Alice! Doing great.",
-                        }
-                    )
-                )
-                ack_2 = await _recv_json(ws_b)
-                recv_2 = await _recv_json(ws_a)
-                assert ack_2["type"] == "message_ack"
-                assert recv_2["type"] == "new_message"
-                assert recv_2["sender_id"] == bob_id
-                assert recv_2["receiver_id"] == alice_id
-                assert recv_2["message"] == "Hi Alice! Doing great."
-
-                # Bob marks conversation read -> Alice gets messages_read
-                await ws_b.send(
-                    json.dumps({"type": "mark_read", "conversation_id": conv_id})
-                )
-                read_evt = await _recv_json(ws_a)
-                assert read_evt["type"] == "messages_read"
-                assert read_evt["conversation_id"] == conv_id
-                assert read_evt["reader_id"] == bob_id
-
-            # Bob disconnected -> Alice receives offline event & MongoDB updated
-            offline_evt = await _recv_json(ws_a)
-            assert offline_evt["type"] == "online_status"
-            assert offline_evt["user_id"] == bob_id
-            assert offline_evt["is_online"] is False
-
-            bob_doc = db["users"].find_one({"_id": ObjectId(bob_id)})
-            assert bob_doc["is_online"] is False
-            assert bob_doc["last_seen"] is not None
-
-            # Alice sends Message 3 while Bob is offline -> persisted in MongoDB
-            await ws_a.send(
-                json.dumps(
-                    {
-                        "type": "send_message",
-                        "conversation_id": conv_id,
-                        "message": "Catch you later!",
-                    }
-                )
-            )
-            ack_3 = await _recv_json(ws_a)
-            assert ack_3["type"] == "message_ack"
-            assert ack_3["message"] == "Catch you later!"
-    finally:
-        sync_client.close()
-
-
-def test_full_one_to_one_chat_e2e():
-    _cleanup_test_records()
-
-    proc = subprocess.Popen(
-        [
-            sys.executable,
-            "-m",
-            "uvicorn",
-            "main:app",
-            "--host",
-            "127.0.0.1",
-            "--port",
-            "8765",
-        ],
-        cwd=str(BACKEND_DIR),
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-    )
-    try:
-        _wait_for_server()
-
-        with httpx.Client(base_url=BASE_HTTP, timeout=10.0, trust_env=False) as client:
-            # Health check
-            r_health = client.get("/api/health")
-            assert r_health.status_code == 200
-            assert r_health.json() == {"status": "ok"}
-
-            # STEP 1-2: User A (Alice) signup + validation checks
-            r_mismatch = client.post(
-                "/api/auth/signup",
-                json={
-                    "name": "Alice",
-                    "email": "alice.demo@example.com",
-                    "password": "password123",
-                    "confirm_password": "password999",
-                },
-            )
-            assert r_mismatch.status_code == 422
-
-            r_signup_a = client.post(
-                "/api/auth/signup",
-                json={
-                    "name": "Alice",
-                    "email": "alice.demo@example.com",
-                    "password": "password123",
-                    "confirm_password": "password123",
-                },
-            )
-            assert r_signup_a.status_code == 201
-            alice_signup_data = r_signup_a.json()
-            _assert_no_password_hash(alice_signup_data)
-            alice_id = alice_signup_data["user"]["id"]
-
-            # Duplicate email rejected
-            r_dup = client.post(
-                "/api/auth/signup",
-                json={
-                    "name": "Alice Duplicate",
-                    "email": "alice.demo@example.com",
-                    "password": "password123",
-                    "confirm_password": "password123",
-                },
-            )
-            assert r_dup.status_code == 409
-
-            # STEP 3: Alice login + invalid password check + /api/auth/me
-            r_bad_login = client.post(
-                "/api/auth/login",
-                json={"email": "alice.demo@example.com", "password": "wrongpassword"},
-            )
-            assert r_bad_login.status_code == 401
-
-            r_login_a = client.post(
-                "/api/auth/login",
-                json={"email": "alice.demo@example.com", "password": "password123"},
-            )
-            assert r_login_a.status_code == 200
-            login_a = r_login_a.json()
-            _assert_no_password_hash(login_a)
-            token_a = login_a["access_token"]
-            headers_a = {"Authorization": f"Bearer {token_a}"}
-
-            r_me_a = client.get("/api/auth/me", headers=headers_a)
-            assert r_me_a.status_code == 200
-            assert r_me_a.json()["email"] == "alice.demo@example.com"
-            _assert_no_password_hash(r_me_a.json())
-
-            # STEP 4: User B (Bob) & User C (Charlie) signup and login
-            r_signup_b = client.post(
-                "/api/auth/signup",
-                json={
-                    "name": "Bob",
-                    "email": "bob.demo@example.com",
-                    "password": "password123",
-                    "confirm_password": "password123",
-                },
-            )
-            assert r_signup_b.status_code == 201
-            bob_id = r_signup_b.json()["user"]["id"]
-
-            r_login_b = client.post(
-                "/api/auth/login",
-                json={"email": "bob.demo@example.com", "password": "password123"},
-            )
-            assert r_login_b.status_code == 200
-            token_b = r_login_b.json()["access_token"]
-            headers_b = {"Authorization": f"Bearer {token_b}"}
-
-            r_signup_c = client.post(
-                "/api/auth/signup",
-                json={
-                    "name": "Charlie",
-                    "email": "charlie.demo@example.com",
-                    "password": "password123",
-                    "confirm_password": "password123",
-                },
-            )
-            assert r_signup_c.status_code == 201
-            r_login_c = client.post(
-                "/api/auth/login",
-                json={"email": "charlie.demo@example.com", "password": "password123"},
-            )
-            assert r_login_c.status_code == 200
-            headers_c = {"Authorization": f"Bearer {r_login_c.json()['access_token']}"}
-
-            # STEP 5-6: Alice searches for Bob; self is excluded
-            r_search = client.get("/api/users/search?q=bob", headers=headers_a)
-            assert r_search.status_code == 200
-            search_results = r_search.json()
-            _assert_no_password_hash(search_results)
-            assert any(u["id"] == bob_id for u in search_results)
-
-            r_search_self = client.get("/api/users/search?q=alice", headers=headers_a)
-            assert r_search_self.status_code == 200
-            assert all(u["id"] != alice_id for u in r_search_self.json())
-
-            # STEP 7-8: Create conversation & verify deduplication
-            r_conv_1 = client.post(
-                "/api/conversations",
-                json={"other_user_id": bob_id},
-                headers=headers_a,
-            )
-            assert r_conv_1.status_code == 200
-            conv_id = r_conv_1.json()["id"]
-
-            r_conv_2 = client.post(
-                "/api/conversations",
-                json={"other_user_id": alice_id},
-                headers=headers_b,
-            )
-            assert r_conv_2.status_code == 200
-            assert r_conv_2.json()["id"] == conv_id
-
-            # Unauthorized 3rd user cannot read conversation or messages
-            assert (
-                client.get(
-                    f"/api/conversations/{conv_id}", headers=headers_c
-                ).status_code
-                == 403
-            )
-            assert (
-                client.get(
-                    f"/api/conversations/{conv_id}/messages", headers=headers_c
-                ).status_code
-                == 403
-            )
-
-            # STEP 9-13: WebSocket real-time messaging + online status + read receipts
-            asyncio.run(
-                _run_websocket_flow(token_a, token_b, alice_id, bob_id, conv_id)
-            )
-
-            # STEP 14-16: Fresh login retrieves conversation & all 3 messages in order
-            r_login_a2 = client.post(
-                "/api/auth/login",
-                json={"email": "alice.demo@example.com", "password": "password123"},
-            )
-            assert r_login_a2.status_code == 200
-            fresh_headers_a = {
-                "Authorization": f"Bearer {r_login_a2.json()['access_token']}"
-            }
-
-            r_convs_a = client.get("/api/conversations", headers=fresh_headers_a)
-            assert r_convs_a.status_code == 200
-            convs_a = r_convs_a.json()
-            assert len(convs_a) == 1
-            assert convs_a[0]["id"] == conv_id
-            assert convs_a[0]["last_message"]["text"] == "Catch you later!"
-
-            r_msgs_b = client.get(
-                f"/api/conversations/{conv_id}/messages", headers=headers_b
-            )
-            assert r_msgs_b.status_code == 200
-            msgs = r_msgs_b.json()
-            assert [m["message"] for m in msgs] == [
-                "Hello Bob!",
-                "Hi Alice! Doing great.",
-                "Catch you later!",
-            ]
-            assert msgs[0]["is_read"] is True
-            assert msgs[2]["is_read"] is False
-
-        # Verify MongoDB structure directly
-        sync_client = MongoClient(settings.mongodb_uri)
+async def ws_flow(ta, tb, alice_id, bob_id, conv_id, db):
+    # Unauthenticated: chat event as first frame -> closed, nothing processed
+    async with ws_connect(BASE_WS, proxy=None) as bad:
+        await bad.send(json.dumps({"type": "send_message", "conversation_id": conv_id, "message": "x"}))
         try:
-            db = sync_client[settings.db_name]
-            persisted_msgs = list(
-                db["messages"]
-                .find({"conversation_id": ObjectId(conv_id)})
-                .sort("timestamp", 1)
-            )
-            assert len(persisted_msgs) == 3
-            persisted_conv = db["conversations"].find_one({"_id": ObjectId(conv_id)})
-            assert persisted_conv["last_message"]["text"] == "Catch you later!"
-        finally:
-            sync_client.close()
+            await asyncio.wait_for(bad.recv(), timeout=5)
+        except Exception as exc:  # ConnectionClosed with 4001
+            assert getattr(getattr(exc, "rcvd", None), "code", None) == 4001
+    # Invalid token -> 4001
+    async with ws_connect(BASE_WS, proxy=None) as bad:
+        await bad.send(json.dumps({"type": "auth", "token": "garbage"}))
+        try:
+            await asyncio.wait_for(bad.recv(), timeout=5)
+            raise AssertionError("expected close")
+        except AssertionError:
+            raise
+        except Exception as exc:
+            assert getattr(getattr(exc, "rcvd", None), "code", None) == 4001
+
+    async with ws_connect(BASE_WS, proxy=None) as a:
+        await a.send(json.dumps({"type": "auth", "token": ta}))
+        assert (await recv(a))["type"] == "auth_ok"
+        async with ws_connect(BASE_WS, proxy=None) as b:
+            await b.send(json.dumps({"type": "auth", "token": tb}))
+            assert (await recv(b))["type"] == "auth_ok"
+            evt = await recv(a)
+            assert evt["type"] == "online_status" and evt["user_id"] == bob_id and evt["is_online"]
+            assert db.users.find_one({"_id": ObjectId(bob_id)})["is_online"] is True
+
+            await a.send(json.dumps({"type": "send_message", "conversation_id": conv_id,
+                                     "message": "Hello Bob!", "sender_id": bob_id}))
+            ack = await recv(a)
+            got = await recv(b)
+            assert ack["type"] == "message_ack" and got["type"] == "new_message"
+            assert got["sender_id"] == alice_id  # spoofed sender_id ignored
+            assert got["message"] == "Hello Bob!"
+
+            await b.send(json.dumps({"type": "send_message", "conversation_id": conv_id, "message": "Hi Alice!"}))
+            await recv(b)
+            assert (await recv(a))["sender_id"] == bob_id
+
+            await b.send(json.dumps({"type": "mark_read", "conversation_id": conv_id}))
+            assert (await recv(a))["type"] == "messages_read"
+        off = await recv(a)
+        assert off["type"] == "online_status" and off["is_online"] is False
+        assert db.users.find_one({"_id": ObjectId(bob_id)})["is_online"] is False
+
+    # Non-participant authenticated user cannot post into the conversation
+    async with ws_connect(BASE_WS, proxy=None) as c:
+        await c.send(json.dumps({"type": "auth", "token": tok("uid_c", "c@example.com", "Carol")}))
+        assert (await recv(c))["type"] == "auth_ok"
+        await c.send(json.dumps({"type": "send_message", "conversation_id": conv_id, "message": "intrude"}))
+        assert (await recv(c))["type"] == "error"
+
+
+def test_firebase_integration():
+    client = MongoClient(settings.mongodb_uri)
+    db = client[TEST_DB]
+    client.drop_database(TEST_DB)
+    env = {**os.environ, "DB_NAME": TEST_DB}
+    proc = subprocess.Popen([sys.executable, str(BACKEND_DIR / "tests" / "run_test_server.py")],
+                            cwd=BACKEND_DIR, env=env)
+    try:
+        with httpx.Client(base_url=BASE_HTTP, trust_env=False, timeout=5) as http:
+            deadline = time.monotonic() + 20
+            while time.monotonic() < deadline:
+                try:
+                    if http.get("/api/health").status_code == 200:
+                        break
+                except httpx.HTTPError:
+                    time.sleep(0.3)
+            else:
+                raise RuntimeError("server not ready")
+
+            # --- protected APIs reject missing / invalid tokens
+            for method, path in [("get", "/api/auth/me"), ("get", "/api/users/search?q=a"),
+                                 ("get", "/api/conversations"), ("post", "/api/auth/session")]:
+                assert getattr(http, method)(path).status_code == 401
+                assert getattr(http, method)(path, headers=hdr("bogus")).status_code == 401
+
+            # --- profile creation, idempotency, unique index
+            ta = tok("uid_a", "Alice@Example.com", "Alice")
+            tb = tok("uid_b", "bob@example.com", "Bob")
+            tc = tok("uid_c", "c@example.com", "Carol")
+            r1 = http.post("/api/auth/session", headers=hdr(ta), json={"name": "Spoofed"})
+            assert r1.status_code == 200 and r1.json()["created"] is True
+            assert r1.json()["user"]["name"] == "Alice"  # token name wins
+            assert r1.json()["user"]["email"] == "alice@example.com"
+            r2 = http.post("/api/auth/session", headers=hdr(ta))
+            assert r2.json()["created"] is False and r2.json()["user"]["id"] == r1.json()["user"]["id"]
+            assert db.users.count_documents({"firebase_uid": "uid_a"}) == 1
+            doc = db.users.find_one({"firebase_uid": "uid_a"})
+            assert doc["devices"] == [] and "password_hash" not in doc
+            assert "firebase_uid_unique" in db.users.index_information()
+            alice_id = r1.json()["user"]["id"]
+            bob_id = http.post("/api/auth/session", headers=hdr(tb)).json()["user"]["id"]
+            http.post("/api/auth/session", headers=hdr(tc))
+            assert http.get("/api/auth/me", headers=hdr(ta)).json()["id"] == alice_id
+
+            # --- legacy account: never merged on unverified email
+            legacy = db.users.insert_one({"name": "Old", "email": "old@example.com",
+                                          "password_hash": "x", "is_online": False})
+            r = http.post("/api/auth/session", headers=hdr(tok("uid_old", "old@example.com", "Old", False)))
+            assert r.status_code == 409
+            assert "firebase_uid" not in db.users.find_one({"_id": legacy.inserted_id})
+            r = http.post("/api/auth/session", headers=hdr(tok("uid_old", "old@example.com", "Old", True)))
+            assert r.status_code == 200 and r.json()["user"]["id"] == str(legacy.inserted_id)
+            linked = db.users.find_one({"_id": legacy.inserted_id})
+            assert linked["firebase_uid"] == "uid_old" and "password_hash" not in linked
+            assert linked["devices"] == []
+
+            # --- search / conversations
+            s = http.get("/api/users/search?q=bob", headers=hdr(ta))
+            assert [u["id"] for u in s.json()] == [bob_id]
+            conv = http.post("/api/conversations", headers=hdr(ta), json={"other_user_id": bob_id})
+            assert conv.status_code == 200
+            conv_id = conv.json()["id"]
+            assert http.post("/api/conversations", headers=hdr(tb), json={"other_user_id": alice_id}).json()["id"] == conv_id
+            assert http.get(f"/api/conversations/{conv_id}", headers=hdr(tc)).status_code == 403
+            assert http.get(f"/api/conversations/{conv_id}/messages", headers=hdr(tc)).status_code == 403
+
+            asyncio.run(ws_flow(ta, tb, alice_id, bob_id, conv_id, db))
+
+            # --- history persisted
+            msgs = http.get(f"/api/conversations/{conv_id}/messages", headers=hdr(ta)).json()
+            assert [m["message"] for m in msgs] == ["Hello Bob!", "Hi Alice!"]
+            assert db.messages.count_documents({}) == 2
+            assert db.users.find_one({"_id": ObjectId(bob_id)})["last_seen"] is not None
     finally:
         proc.terminate()
         try:
             proc.wait(timeout=5)
         except subprocess.TimeoutExpired:
             proc.kill()
+        client.drop_database(TEST_DB)
+        client.close()

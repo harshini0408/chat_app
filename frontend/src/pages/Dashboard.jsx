@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { useParams, useSearchParams } from "react-router-dom";
 import ChatWindow from "../components/ChatWindow";
 import Sidebar from "../components/Sidebar";
 import { useAuth } from "../context/AuthContext";
-import { getErrorMessage } from "../services/api";
+import { getErrorMessage, getIdToken } from "../services/api";
 import {
   createConversationApi,
   getConversationApi,
@@ -10,6 +11,10 @@ import {
   listConversationsApi,
   markConversationReadApi,
 } from "../services/auth";
+import {
+  consumePendingConversationId,
+  onNotificationOpen,
+} from "../services/notifications";
 import { ChatWebSocket } from "../services/websocket";
 import "../styles/chat.css";
 
@@ -33,7 +38,10 @@ function sortConversations(list) {
 }
 
 export default function Dashboard() {
-  const { user, token, logout } = useAuth();
+  const { user, logout } = useAuth();
+  const { conversationId: routeConversationId } = useParams();
+  const [searchParams] = useSearchParams();
+  const queryConversationId = searchParams.get("conversation");
   const [conversations, setConversations] = useState([]);
   const [loadingConversations, setLoadingConversations] = useState(true);
   const [selectedConversationId, setSelectedConversationId] = useState(null);
@@ -41,10 +49,16 @@ export default function Dashboard() {
   const [loadingMessages, setLoadingMessages] = useState(false);
   const [wsStatus, setWsStatus] = useState("disconnected");
   const [errorBanner, setErrorBanner] = useState("");
+  const [isPageHidden, setIsPageHidden] = useState(() =>
+    typeof document !== "undefined" ? document.visibilityState === "hidden" : false
+  );
 
   const wsRef = useRef(null);
   const selectedIdRef = useRef(null);
   selectedIdRef.current = selectedConversationId;
+  const conversationsRef = useRef([]);
+  conversationsRef.current = conversations;
+  const handledDeepLinkRef = useRef(null);
 
   const selectedConversation =
     conversations.find((c) => c.id === selectedConversationId) || null;
@@ -90,6 +104,70 @@ export default function Dashboard() {
     }
   }, []);
 
+  const openConversationById = useCallback(
+    async (targetId) => {
+      if (!targetId) return;
+      const existing = conversationsRef.current.find((c) => c.id === targetId);
+      if (existing) {
+        await openConversation(existing);
+        return;
+      }
+      setErrorBanner("");
+      try {
+        const conv = await getConversationApi(targetId);
+        setConversations((prev) => {
+          if (prev.some((c) => c.id === conv.id)) {
+            return sortConversations(
+              prev.map((c) => (c.id === conv.id ? conv : c))
+            );
+          }
+          return sortConversations([conv, ...prev]);
+        });
+        await openConversation(conv);
+      } catch (err) {
+        setErrorBanner(getErrorMessage(err, "Could not open conversation."));
+      }
+    },
+    [openConversation]
+  );
+
+  useEffect(() => {
+    const handleVisibility = () => {
+      setIsPageHidden(document.visibilityState === "hidden");
+    };
+    document.addEventListener("visibilitychange", handleVisibility);
+    return () => {
+      document.removeEventListener("visibilitychange", handleVisibility);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (wsStatus !== "connected" || !wsRef.current) return;
+    wsRef.current.send({
+      type: "set_active_conversation",
+      conversation_id: isPageHidden ? null : selectedConversationId,
+    });
+  }, [wsStatus, selectedConversationId, isPageHidden]);
+
+  useEffect(() => {
+    const unsub = onNotificationOpen((convId) => {
+      openConversationById(convId);
+    });
+    const pendingId = consumePendingConversationId();
+    if (pendingId && user?.id) {
+      openConversationById(pendingId);
+    }
+    return unsub;
+  }, [openConversationById, user?.id]);
+
+  useEffect(() => {
+    const targetId = routeConversationId || queryConversationId;
+    if (!targetId || !user?.id) return;
+    if (handledDeepLinkRef.current === targetId) return;
+    handledDeepLinkRef.current = targetId;
+    openConversationById(targetId);
+  }, [routeConversationId, queryConversationId, user?.id, openConversationById]);
+
   const handleSelectSearchUser = async (targetUser) => {
     setErrorBanner("");
     try {
@@ -110,8 +188,8 @@ export default function Dashboard() {
   };
 
   useEffect(() => {
-    if (!token) return;
-    const ws = new ChatWebSocket(token);
+    if (!user?.id) return;
+    const ws = new ChatWebSocket(() => getIdToken());
     wsRef.current = ws;
 
     const unsubStatus = ws.onStatusChange((status) => {
@@ -219,7 +297,7 @@ export default function Dashboard() {
       ws.disconnect();
       wsRef.current = null;
     };
-  }, [token, user?.id]);
+  }, [user?.id]);
 
   const handleSendMessage = (text) => {
     if (!selectedConversationId || !wsRef.current) return false;

@@ -1,4 +1,5 @@
 import axios from "axios";
+import { auth } from "../firebase/firebase";
 
 export const API_BASE_URL =
   import.meta.env.VITE_API_URL || "http://localhost:8000";
@@ -19,8 +20,14 @@ export function setUnauthorizedHandler(handler) {
   onUnauthorized = handler;
 }
 
-api.interceptors.request.use((config) => {
-  const token = localStorage.getItem("chat_token");
+// Returns a fresh Firebase ID token (the SDK refreshes it when near expiry).
+export async function getIdToken(forceRefresh = false) {
+  const current = auth.currentUser;
+  return current ? current.getIdToken(forceRefresh) : null;
+}
+
+api.interceptors.request.use(async (config) => {
+  const token = await getIdToken();
   if (token) {
     config.headers.Authorization = `Bearer ${token}`;
   }
@@ -29,15 +36,29 @@ api.interceptors.request.use((config) => {
 
 api.interceptors.response.use(
   (response) => response,
-  (error) => {
+  async (error) => {
     const status = error?.response?.status;
-    const url = error?.config?.url || "";
-    if (
-      status === 401 &&
-      !url.includes("/api/auth/login") &&
-      !url.includes("/api/auth/signup")
-    ) {
-      if (onUnauthorized) {
+    const config = error?.config;
+    if (status === 401 && config) {
+      // Token may have just expired: refresh once and retry.
+      if (!config._retried && auth.currentUser) {
+        config._retried = true;
+        try {
+          const token = await getIdToken(true);
+          config.headers.Authorization = `Bearer ${token}`;
+          return await api.request(config);
+        } catch (retryError) {
+          error = retryError;
+        }
+      }
+      const isDeviceDeactivate =
+        typeof config.url === "string" &&
+        config.url.includes("/api/devices/current");
+      if (
+        error?.response?.status === 401 &&
+        onUnauthorized &&
+        !isDeviceDeactivate
+      ) {
         onUnauthorized();
       }
     }

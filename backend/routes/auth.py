@@ -1,33 +1,29 @@
-from fastapi import APIRouter, Depends, status
+from fastapi import APIRouter, Depends
 
-from schemas.auth import LoginRequest, SignupRequest, SignupResponse, TokenResponse
+from schemas.auth import SessionRequest, SessionResponse
 from schemas.user import UserMe, to_me
-from services.auth_service import get_current_user, login_user, signup_user
+from services.auth_service import (
+    get_current_user,
+    get_or_create_profile,
+    get_verified_claims,
+)
 
 router = APIRouter(prefix="/api/auth", tags=["Auth"])
 
 
-@router.post(
-    "/signup",
-    response_model=SignupResponse,
-    status_code=status.HTTP_201_CREATED,
-)
-async def signup(payload: SignupRequest):
-    user_doc = await signup_user(payload)
-    return SignupResponse(
-        message="Account created successfully",
-        user=to_me(user_doc),
-    )
+@router.post("/session", response_model=SessionResponse)
+async def create_session(
+    payload: SessionRequest | None = None,
+    claims: dict = Depends(get_verified_claims),
+):
+    """Called by React after Firebase sign-in/sign-up.
 
-
-@router.post("/login", response_model=TokenResponse)
-async def login(payload: LoginRequest):
-    token, user_doc = await login_user(payload)
-    return TokenResponse(
-        access_token=token,
-        token_type="bearer",
-        user=to_me(user_doc),
+    Idempotent: creates the MongoDB profile on first call, returns it afterwards.
+    """
+    user_doc, created = await get_or_create_profile(
+        claims, payload.name if payload else None
     )
+    return SessionResponse(created=created, user=to_me(user_doc))
 
 
 @router.get("/me", response_model=UserMe)

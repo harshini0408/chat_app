@@ -1,11 +1,10 @@
-import { useState } from "react";
+﻿import { useState } from "react";
 import { Link, useNavigate } from "react-router-dom";
-import { useAuth } from "../context/AuthContext";
-import { getErrorMessage } from "../services/api";
+import { getAuthErrorMessage, useAuth } from "../context/AuthContext";
 import "../styles/auth.css";
 
 export default function Signup() {
-  const { signup } = useAuth();
+  const { signup, loginWithGoogle } = useAuth();
   const navigate = useNavigate();
   const [form, setForm] = useState({
     name: "",
@@ -47,13 +46,22 @@ export default function Signup() {
         password: form.password,
         confirmPassword: form.confirmPassword,
       });
-      navigate("/login", {
-        state: {
-          successMessage: "Account created successfully. Please log in.",
-        },
-      });
+      navigate("/", { replace: true });
     } catch (err) {
-      setError(getErrorMessage(err, "Registration failed. Please try again."));
+      setError(getAuthErrorMessage(err, "Registration failed. Please try again."));
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleGoogle = async () => {
+    setError("");
+    setSubmitting(true);
+    try {
+      await loginWithGoogle();
+      navigate("/", { replace: true });
+    } catch (err) {
+      setError(getAuthErrorMessage(err, "Google sign-in failed."));
     } finally {
       setSubmitting(false);
     }
@@ -126,6 +134,15 @@ export default function Signup() {
             {submitting ? "Creating account..." : "Sign Up"}
           </button>
         </form>
+
+        <button
+          type="button"
+          className="btn-google"
+          onClick={handleGoogle}
+          disabled={submitting}
+        >
+          Continue with Google
+        </button>
 
         <p className="auth-footer">
           Already have an account? <Link to="/login">Log in</Link>

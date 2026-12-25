@@ -1,3 +1,4 @@
+import asyncio
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 
@@ -9,17 +10,29 @@ from config import settings
 from database import close_db, init_db, users
 from routes.auth import router as auth_router
 from routes.conversations import router as conversations_router
+from routes.devices import router as devices_router
 from routes.messages import router as messages_router
 from routes.users import router as users_router
-from services.auth_service import decode_access_token
-from services.message_service import create_and_persist_message, mark_conversation_read
+from services.auth_service import get_user_by_token
+from services.firebase_service import init_firebase
+from services.message_service import (
+    create_and_persist_message,
+    mark_conversation_read,
+    verify_conversation_participant,
+)
+from services.notification_service import (
+    drain_pending_notifications,
+    schedule_new_message_notification,
+)
 from websocket.manager import manager
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    init_firebase()
     await init_db()
     yield
+    await drain_pending_notifications()
     await close_db()
 
 
@@ -41,6 +54,7 @@ app.include_router(auth_router)
 app.include_router(users_router)
 app.include_router(conversations_router)
 app.include_router(messages_router)
+app.include_router(devices_router)
 
 
 @app.get("/api/health")
@@ -48,20 +62,41 @@ async def health():
     return {"status": "ok"}
 
 
-@app.websocket("/ws/{token}")
-async def websocket_endpoint(websocket: WebSocket, token: str):
-    try:
-        user_id_str = decode_access_token(token)
-        user_oid = ObjectId(user_id_str)
-        user_doc = await users.find_one({"_id": user_oid})
-    except HTTPException:
-        user_doc = None
+async def _authenticate_websocket(websocket: WebSocket) -> dict | None:
+    """Handshake: the first frame must be {"type":"auth","token":<Firebase ID token>}.
 
+    The token is never put in the URL (so it can't leak into logs). No chat
+    event is processed until this succeeds. Returns the MongoDB user or None.
+    """
+    try:
+        data = await asyncio.wait_for(
+            websocket.receive_json(), timeout=settings.ws_auth_timeout_seconds
+        )
+        if not isinstance(data, dict) or data.get("type") != "auth":
+            return None
+        token = data.get("token")
+        if not isinstance(token, str):
+            return None
+        return await get_user_by_token(token)
+    except (asyncio.TimeoutError, ValueError, WebSocketDisconnect, HTTPException):
+        return None
+    except RuntimeError:
+        return None
+
+
+@app.websocket("/ws")
+async def websocket_endpoint(websocket: WebSocket):
+    await websocket.accept()
+    user_doc = await _authenticate_websocket(websocket)
     if not user_doc:
         await websocket.close(code=4001)
         return
 
-    became_online = await manager.connect(user_id_str, websocket)
+    user_oid = user_doc["_id"]
+    user_id_str = str(user_oid)
+    await websocket.send_json({"type": "auth_ok", "user_id": user_id_str})
+
+    became_online = await manager.connect(user_id_str, websocket, accept=False)
     if became_online:
         await users.update_one({"_id": user_oid}, {"$set": {"is_online": True}})
         await manager.broadcast(
@@ -94,6 +129,21 @@ async def websocket_endpoint(websocket: WebSocket, token: str):
 
             if event_type == "ping":
                 await websocket.send_json({"type": "pong"})
+                continue
+
+            if event_type == "set_active_conversation":
+                raw_conv_id = data.get("conversation_id")
+                if raw_conv_id is None or raw_conv_id == "":
+                    manager.set_active_conversation(websocket, None)
+                    continue
+                if not isinstance(raw_conv_id, str):
+                    manager.set_active_conversation(websocket, None)
+                    continue
+                try:
+                    await verify_conversation_participant(raw_conv_id, user_oid)
+                    manager.set_active_conversation(websocket, raw_conv_id)
+                except HTTPException:
+                    manager.set_active_conversation(websocket, None)
                 continue
 
             if event_type == "send_message":
@@ -134,6 +184,7 @@ async def websocket_endpoint(websocket: WebSocket, token: str):
                 if "client_temp_id" in data:
                     ack_payload["client_temp_id"] = data["client_temp_id"]
                 await manager.send_to_user(user_id_str, ack_payload)
+                schedule_new_message_notification(msg_doc, user_doc)
                 continue
 
             if event_type == "mark_read":

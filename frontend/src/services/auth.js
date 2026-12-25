@@ -1,18 +1,10 @@
 import api from "./api";
 
-export async function signupApi({ name, email, password, confirmPassword }) {
-  const { data } = await api.post("/api/auth/signup", {
-    name,
-    email,
-    password,
-    confirm_password: confirmPassword,
-  });
-  return data;
-}
-
-export async function loginApi({ email, password }) {
-  const { data } = await api.post("/api/auth/login", { email, password });
-  return data;
+// Identity is taken from the verified Firebase ID token (Authorization header).
+// `name` is only a display-name hint used when the token has none.
+export async function createSessionApi(name) {
+  const { data } = await api.post("/api/auth/session", name ? { name } : {});
+  return data.user;
 }
 
 export async function fetchMeApi() {

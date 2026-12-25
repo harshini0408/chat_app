@@ -1,14 +1,14 @@
 import { useState } from "react";
 import { Link, useLocation, useNavigate } from "react-router-dom";
-import { useAuth } from "../context/AuthContext";
-import { getErrorMessage } from "../services/api";
+import { getAuthErrorMessage, useAuth } from "../context/AuthContext";
 import "../styles/auth.css";
 
 export default function Login() {
-  const { login } = useAuth();
+  const { login, loginWithGoogle } = useAuth();
   const navigate = useNavigate();
   const location = useLocation();
   const successMessage = location.state?.successMessage || "";
+  const redirectTo = location.state?.from?.pathname || "/";
 
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
@@ -27,9 +27,22 @@ export default function Login() {
     setSubmitting(true);
     try {
       await login(email.trim(), password);
-      navigate("/", { replace: true });
+      navigate(redirectTo, { replace: true });
     } catch (err) {
-      setError(getErrorMessage(err, "Invalid email or password."));
+      setError(getAuthErrorMessage(err, "Invalid email or password."));
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleGoogle = async () => {
+    setError("");
+    setSubmitting(true);
+    try {
+      await loginWithGoogle();
+      navigate(redirectTo, { replace: true });
+    } catch (err) {
+      setError(getAuthErrorMessage(err, "Google sign-in failed."));
     } finally {
       setSubmitting(false);
     }
@@ -79,6 +92,15 @@ export default function Login() {
             {submitting ? "Logging in..." : "Log In"}
           </button>
         </form>
+
+        <button
+          type="button"
+          className="btn-google"
+          onClick={handleGoogle}
+          disabled={submitting}
+        >
+          Continue with Google
+        </button>
 
         <p className="auth-footer">
           Don&apos;t have an account? <Link to="/signup">Sign up</Link>

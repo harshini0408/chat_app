@@ -3,3 +3,12 @@ __pycache__
 .env
 dist
 .venv
+
+# Firebase Admin SDK private keys - NEVER commit
+backend/chat-app-df924-firebase-adminsdk-fbsvc-cb396eacdc.json
+*firebase-adminsdk*.json
+serviceAccount*.json
+*-service-account*.json
+.env.*
+!.env.example
+.pytest_cache
