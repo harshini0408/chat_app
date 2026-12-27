@@ -1,0 +1,47 @@
+{
+  "project_info": {
+    "project_number": "484571060617",
+    "project_id": "chat-app-df924",
+    "storage_bucket": "chat-app-df924.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:484571060617:android:c6a7e749fc5042790ce958",
+        "android_client_info": {
+          "package_name": "com.harshini.chatapp"
+        }
+      },
+      "oauth_client": [
+        {
+          "client_id": "484571060617-eod7tof6q5pc19ruke27edab218rfopd.apps.googleusercontent.com",
+          "client_type": 1,
+          "android_info": {
+            "package_name": "com.harshini.chatapp",
+            "certificate_hash": "47eab24080f75c8d4bdff7b4418c02f1018bd675"
+          }
+        },
+        {
+          "client_id": "484571060617-951orde5ga9v2o6hgnpr3ttpktdov7q0.apps.googleusercontent.com",
+          "client_type": 3
+        }
+      ],
+      "api_key": [
+        {
+          "current_key": "AIzaSyAR4wK7K-v-CCaJXmCtCcRL7oykxj6uTBo"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": [
+            {
+              "client_id": "484571060617-951orde5ga9v2o6hgnpr3ttpktdov7q0.apps.googleusercontent.com",
+              "client_type": 3
+            }
+          ]
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}

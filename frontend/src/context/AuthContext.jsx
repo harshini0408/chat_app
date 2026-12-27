@@ -1,12 +1,27 @@
-import { createContext, useCallback, useContext, useEffect, useRef, useState } from "react";
+
+import {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useRef,
+  useState,
+} from "react";
+
 import {
   createUserWithEmailAndPassword,
   onAuthStateChanged,
   signInWithEmailAndPassword,
   signInWithPopup,
+  signInWithCredential,
+  GoogleAuthProvider,
   signOut,
   updateProfile,
 } from "firebase/auth";
+
+import { Capacitor } from "@capacitor/core";
+import { FirebaseAuthentication } from "@capacitor-firebase/authentication";
+
 import { auth, googleProvider } from "../firebase/firebase";
 import { setUnauthorizedHandler } from "../services/api";
 import { createSessionApi } from "../services/auth";
@@ -31,50 +46,71 @@ const FIREBASE_ERRORS = {
   "auth/user-disabled": "This account has been disabled.",
 };
 
-export function getAuthErrorMessage(error, fallback = "Authentication failed.") {
+export function getAuthErrorMessage(
+  error,
+  fallback = "Authentication failed."
+) {
   const code = error?.code;
-  if (code && FIREBASE_ERRORS[code]) return FIREBASE_ERRORS[code];
+
+  if (code && FIREBASE_ERRORS[code]) {
+    return FIREBASE_ERRORS[code];
+  }
+
   const detail = error?.response?.data?.detail;
-  if (typeof detail === "string") return detail;
+
+  if (typeof detail === "string") {
+    return detail;
+  }
+
   return error?.message || fallback;
 }
 
 export function AuthProvider({ children }) {
   const [user, setUser] = useState(null); // MongoDB profile
   const [loading, setLoading] = useState(true);
-  // While an explicit login/signup flow runs, it syncs the profile itself;
-  // the auth-state listener must not race it.
+
+  // Prevent the auth-state listener from racing explicit login/signup flows.
   const busyRef = useRef(false);
 
-  const logout = useCallback(async ({ skipRemoteDeactivate = false } = {}) => {
-    if (!skipRemoteDeactivate && auth.currentUser) {
-      await deactivateCurrentDevice().catch(() => {});
-    }
-    setUser(null);
-    try {
-      await signOut(auth);
-    } catch {
-      // ignore
-    }
-  }, []);
+  const logout = useCallback(
+    async ({ skipRemoteDeactivate = false } = {}) => {
+      if (!skipRemoteDeactivate && auth.currentUser) {
+        await deactivateCurrentDevice().catch(() => { });
+      }
+
+      setUser(null);
+
+      try {
+        await signOut(auth);
+      } catch {
+        // Ignore sign-out errors.
+      }
+    },
+    []
+  );
 
   useEffect(() => {
-    setUnauthorizedHandler(() => logout({ skipRemoteDeactivate: true }));
+    setUnauthorizedHandler(() =>
+      logout({ skipRemoteDeactivate: true })
+    );
   }, [logout]);
 
-  // Restores the session after refresh and reacts to sign-in/out.
+  // Restore the session after refresh and react to Firebase auth changes.
   useEffect(() => {
     return onAuthStateChanged(auth, async (fbUser) => {
       if (busyRef.current) return;
+
       if (!fbUser) {
         setUser(null);
         setLoading(false);
         return;
       }
+
       try {
-        setUser(await createSessionApi());
+        const profile = await createSessionApi();
+        setUser(profile);
       } catch {
-        await signOut(auth).catch(() => {});
+        await signOut(auth).catch(() => { });
         setUser(null);
       } finally {
         setLoading(false);
@@ -84,12 +120,13 @@ export function AuthProvider({ children }) {
 
   const runFlow = useCallback(async (fn) => {
     busyRef.current = true;
+
     try {
       const profile = await fn();
       setUser(profile);
       return profile;
     } catch (err) {
-      await signOut(auth).catch(() => {});
+      await signOut(auth).catch(() => { });
       setUser(null);
       throw err;
     } finally {
@@ -97,6 +134,7 @@ export function AuthProvider({ children }) {
     }
   }, []);
 
+  // Email/password login.
   const login = useCallback(
     (email, password) =>
       runFlow(async () => {
@@ -106,21 +144,56 @@ export function AuthProvider({ children }) {
     [runFlow]
   );
 
+  // Email/password signup.
   const signup = useCallback(
     ({ name, email, password }) =>
       runFlow(async () => {
-        const cred = await createUserWithEmailAndPassword(auth, email, password);
-        await updateProfile(cred.user, { displayName: name });
-        await cred.user.getIdToken(true); // refresh so the token carries `name`
+        const cred = await createUserWithEmailAndPassword(
+          auth,
+          email,
+          password
+        );
+
+        await updateProfile(cred.user, {
+          displayName: name,
+        });
+
+        await cred.user.getIdToken(true);
+
         return createSessionApi(name);
       }),
     [runFlow]
   );
 
+  // Google login: native authentication on Android, popup on web.
   const loginWithGoogle = useCallback(
     () =>
       runFlow(async () => {
-        await signInWithPopup(auth, googleProvider);
+        if (Capacitor.isNativePlatform()) {
+          // Step 1: Open native Google sign-in.
+          const result =
+            await FirebaseAuthentication.signInWithGoogle();
+
+          // Step 2: Obtain the Google ID token.
+          const idToken = result.credential?.idToken;
+
+          if (!idToken) {
+            throw new Error(
+              "Google sign-in did not return an ID token."
+            );
+          }
+
+          // Step 3: Authenticate Firebase JavaScript SDK.
+          const credential =
+            GoogleAuthProvider.credential(idToken);
+
+          await signInWithCredential(auth, credential);
+        } else {
+          // Browser-based Google sign-in.
+          await signInWithPopup(auth, googleProvider);
+        }
+
+        // Step 4: Create/retrieve the backend MongoDB session.
         return createSessionApi();
       }),
     [runFlow]
@@ -128,7 +201,14 @@ export function AuthProvider({ children }) {
 
   return (
     <AuthContext.Provider
-      value={{ user, loading, login, signup, loginWithGoogle, logout }}
+      value={{
+        user,
+        loading,
+        login,
+        signup,
+        loginWithGoogle,
+        logout,
+      }}
     >
       {children}
     </AuthContext.Provider>
@@ -137,8 +217,10 @@ export function AuthProvider({ children }) {
 
 export function useAuth() {
   const ctx = useContext(AuthContext);
+
   if (!ctx) {
     throw new Error("useAuth must be used inside AuthProvider");
   }
+
   return ctx;
 }
