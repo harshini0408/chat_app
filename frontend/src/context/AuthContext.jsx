@@ -25,7 +25,11 @@ import { FirebaseAuthentication } from "@capacitor-firebase/authentication";
 import { auth, googleProvider } from "../firebase/firebase";
 import { setUnauthorizedHandler } from "../services/api";
 import { createSessionApi } from "../services/auth";
-import { deactivateCurrentDevice } from "../services/notifications";
+
+import {
+  deactivateCurrentDevice,
+  initNativePushNotifications,
+} from "../services/notifications";
 
 const AuthContext = createContext(null);
 
@@ -66,11 +70,21 @@ export function getAuthErrorMessage(
 }
 
 export function AuthProvider({ children }) {
-  const [user, setUser] = useState(null); // MongoDB profile
+  const [user, setUser] = useState(null);
   const [loading, setLoading] = useState(true);
 
-  // Prevent the auth-state listener from racing explicit login/signup flows.
+  // Prevent auth-state listener races during explicit login/signup flows.
   const busyRef = useRef(false);
+
+  // Initialize Android push notifications without affecting authentication.
+  const initializePushNotifications = useCallback(() => {
+    initNativePushNotifications().catch((error) => {
+      console.warn(
+        "Could not initialize push notifications:",
+        error
+      );
+    });
+  }, []);
 
   const logout = useCallback(
     async ({ skipRemoteDeactivate = false } = {}) => {
@@ -95,7 +109,7 @@ export function AuthProvider({ children }) {
     );
   }, [logout]);
 
-  // Restore the session after refresh and react to Firebase auth changes.
+  // Restore session after refresh and react to Firebase auth changes.
   useEffect(() => {
     return onAuthStateChanged(auth, async (fbUser) => {
       if (busyRef.current) return;
@@ -108,7 +122,11 @@ export function AuthProvider({ children }) {
 
       try {
         const profile = await createSessionApi();
+
         setUser(profile);
+
+        // Register this Android installation for FCM.
+        initializePushNotifications();
       } catch {
         await signOut(auth).catch(() => { });
         setUser(null);
@@ -116,23 +134,31 @@ export function AuthProvider({ children }) {
         setLoading(false);
       }
     });
-  }, []);
+  }, [initializePushNotifications]);
 
-  const runFlow = useCallback(async (fn) => {
-    busyRef.current = true;
+  const runFlow = useCallback(
+    async (fn) => {
+      busyRef.current = true;
 
-    try {
-      const profile = await fn();
-      setUser(profile);
-      return profile;
-    } catch (err) {
-      await signOut(auth).catch(() => { });
-      setUser(null);
-      throw err;
-    } finally {
-      busyRef.current = false;
-    }
-  }, []);
+      try {
+        const profile = await fn();
+
+        setUser(profile);
+
+        // Register after successful login/signup.
+        initializePushNotifications();
+
+        return profile;
+      } catch (err) {
+        await signOut(auth).catch(() => { });
+        setUser(null);
+        throw err;
+      } finally {
+        busyRef.current = false;
+      }
+    },
+    [initializePushNotifications]
+  );
 
   // Email/password login.
   const login = useCallback(

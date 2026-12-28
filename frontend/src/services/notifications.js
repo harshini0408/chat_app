@@ -1,5 +1,6 @@
 import api from "./api";
-
+import { Capacitor } from "@capacitor/core";
+import { PushNotifications } from "@capacitor/push-notifications";
 const DEVICE_ID_KEY = "chat_app_device_id";
 const DEVICE_REGISTERED_KEY = "chat_app_device_registered";
 
@@ -160,6 +161,82 @@ export function consumePendingConversationId() {
  *   3. 'registration' listener -> registerDeviceToken({ fcmToken: token.value, platform: 'android' })
  *   4. 'pushNotificationActionPerformed' listener -> handleNotificationClick(action)
  */
+let pushListenersReady = false;
+let pushInitPromise = null;
+
 export async function initNativePushNotifications() {
-  return () => {};
+  // Push notifications are only configured for the Android app.
+  if (!Capacitor.isNativePlatform()) {
+    return;
+  }
+
+  // Prevent simultaneous initialization calls.
+  if (pushInitPromise) {
+    return pushInitPromise;
+  }
+
+  pushInitPromise = (async () => {
+    try {
+      // Attach listeners only once for the app session.
+      if (!pushListenersReady) {
+        await PushNotifications.addListener(
+          "registration",
+          async (token) => {
+            try {
+              await registerDeviceToken({
+                fcmToken: token.value,
+                platform: "android",
+              });
+
+              console.log("FCM device registered successfully.");
+            } catch (error) {
+              console.error(
+                "Backend device registration failed:",
+                error
+              );
+            }
+          }
+        );
+
+        await PushNotifications.addListener(
+          "registrationError",
+          (error) => {
+            console.error("FCM registration error:", error);
+          }
+        );
+
+        await PushNotifications.addListener(
+          "pushNotificationActionPerformed",
+          (action) => {
+            handleNotificationClick(action.notification);
+          }
+        );
+
+        pushListenersReady = true;
+      }
+
+      // Check notification permission.
+      let permission = await PushNotifications.checkPermissions();
+
+      if (permission.receive === "prompt") {
+        permission = await PushNotifications.requestPermissions();
+      }
+
+      if (permission.receive !== "granted") {
+        console.warn("Notification permission was not granted.");
+        return;
+      }
+
+      // This triggers the registration event containing the FCM token.
+      await PushNotifications.register();
+
+    } catch (error) {
+      console.error("Push notification initialization failed:", error);
+      throw error;
+    } finally {
+      pushInitPromise = null;
+    }
+  })();
+
+  return pushInitPromise;
 }
